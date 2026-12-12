@@ -1,0 +1,307 @@
+from dotenv import load_dotenv
+load_dotenv()
+from fastapi.middleware.cors import CORSMiddleware
+from pathlib import Path
+from uuid import uuid4
+from io import BytesIO
+from zipfile import ZipFile, BadZipFile
+
+from fastapi import FastAPI, UploadFile, File, HTTPException
+import fitz
+from docx import Document
+import json
+import anthropic
+from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+from anthropic.types.messages.batch_create_params import Request
+app = FastAPI(
+    title="NAAM TEAM AI",
+    description="Multi-Agent AI Resume Screening and Candidate Ranking System",
+    version="1.0.0"
+)
+
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:8501",
+        "http://127.0.0.1:8501",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+@app.post("/batch-screen")
+def run_anthropic_batch():
+    client = anthropic.Anthropic()
+    message_batch = client.messages.batches.create(
+        requests=[
+            Request(
+                custom_id="my-first-request",
+                params=MessageCreateParamsNonStreaming(
+                    model="claude-haiku-4-5",
+                    max_tokens=1024,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": "Hello, world",
+                        }
+                    ],
+                ),
+            ),
+            Request(
+                custom_id="my-second-request",
+                params=MessageCreateParamsNonStreaming(
+                    model="claude-sonnet-4-5",
+                    max_tokens=1024,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": "Hi again, friend",
+                        }
+                    ],
+                ),
+            ),
+        ]
+    )
+    return {"batch_id": message_batch.id, "status": message_batch.processing_status}
+# RESUME UPLOAD CONFIGURATION
+
+MAX_RESUMES = 15
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+UPLOAD_DIR = Path("data/uploads")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+MAX_RESUMES = 15
+MAX_FILE_SIZE = 10 * 1024 * 1024
+
+UPLOAD_DIR = Path("data/uploads")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@app.get("/")
+def home():
+    return {
+        "message": "Welcome to NAAM TEAM AI Backend!",
+        "status": "running"
+    }
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "healthy",
+        "service": "NAAM TEAM AI"
+    }
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+# RESUME FILE VALIDATION
+
+def validate_resume(filename: str, content: bytes):
+
+    extension = Path(filename).suffix.lower()
+
+    if extension == ".pdf":
+
+        if not content.startswith(b"%PDF-"):
+            raise ValueError("Invalid PDF file content.")
+
+        return "PDF"
+
+    elif extension == ".docx":
+
+        try:
+            with ZipFile(BytesIO(content)) as archive:
+
+                names = archive.namelist()
+
+                if (
+                    "[Content_Types].xml" not in names
+                    or "word/document.xml" not in names
+                ):
+                    raise ValueError("Invalid DOCX document.")
+
+        except BadZipFile:
+            raise ValueError("Invalid DOCX file content.")
+
+        return "DOCX"
+
+    else:
+        raise ValueError(
+            "Only PDF and DOCX files are supported."
+        )
+# MULTIPLE RESUME UPLOAD API
+
+@app.post("/upload-resumes")
+async def upload_resumes(files: list[UploadFile] = File(...)):
+
+    if not files:
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload at least one resume."
+        )
+
+    if len(files) > MAX_RESUMES:
+        raise HTTPException(
+            status_code=400,
+            detail="Maximum 15 resumes can be uploaded at once."
+        )
+
+    validated_files = []
+
+    # Validate all files before saving any
+    for file in files:
+
+        if not file.filename:
+            raise HTTPException(
+                status_code=400,
+                detail="A file has no filename."
+            )
+
+        try:
+            content = await file.read(MAX_FILE_SIZE + 1)
+
+            if len(content) > MAX_FILE_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"{file.filename} exceeds the 10 MB limit."
+                )
+
+            file_type = validate_resume(file.filename, content)
+
+            validated_files.append({
+                "original_filename": file.filename,
+                "content": content,
+                "file_type": file_type
+            })
+
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{file.filename}: {error}"
+            )
+
+    uploaded_resumes = []
+
+    for item in validated_files:
+
+        file_id = str(uuid4())
+        extension = ".pdf" if item["file_type"] == "PDF" else ".docx"
+        saved_path = UPLOAD_DIR / f"{file_id}{extension}"
+
+        saved_path.write_bytes(item["content"])
+
+        uploaded_resumes.append({
+            "resume_id": file_id,
+            "filename": item["original_filename"],
+            "file_type": item["file_type"],
+            "status": "uploaded"
+        })
+
+    return {
+        "message": "Resumes uploaded successfully.",
+        "total_uploaded": len(uploaded_resumes),
+        "resumes": uploaded_resumes
+    }    
+# RESUME PARSING AND CANDIDATE RANKING
+
+SKILLS = [
+    "python", "java", "sql", "machine learning",
+    "deep learning", "artificial intelligence",
+    "fastapi", "django", "flask", "html",
+    "css", "javascript", "react", "aws",
+    "docker", "data science", "nlp",
+    "communication", "leadership"
+]
+
+
+def extract_resume_text(file_path):
+    extension = file_path.suffix.lower()
+
+    if extension == ".pdf":
+        doc = fitz.open(str(file_path))
+        return "\n".join(page.get_text() for page in doc)
+
+    elif extension == ".docx":
+        doc = Document(str(file_path))
+        return "\n".join(p.text for p in doc.paragraphs)
+
+    return ""
+
+
+@app.get("/analyze-resumes")
+def analyze_resumes(job_description: str = "python machine learning sql artificial intelligence"):
+
+    candidates = []
+
+    for file_path in UPLOAD_DIR.iterdir():
+
+        if file_path.suffix.lower() not in [".pdf", ".docx"]:
+            continue
+
+        try:
+            text = extract_resume_text(file_path)
+            resume_text = text.lower()
+
+            matched_skills = [
+                skill for skill in SKILLS
+                if skill in resume_text
+            ]
+
+            job_words = set(job_description.lower().split())
+            matched_words = job_words.intersection(
+                set(resume_text.split())
+            )
+
+            score = round(
+                len(matched_words) / max(len(job_words), 1) * 100,
+                2
+            )
+
+            candidates.append({
+                "candidate": file_path.name,
+                "score": score,
+                "skills": matched_skills,
+                "total_skills": len(matched_skills),
+                "status": "Analyzed"
+            })
+
+        except Exception as e:
+            candidates.append({
+                "candidate": file_path.name,
+                "error": str(e),
+                "status": "Failed"
+            })
+
+    candidates.sort(
+        key=lambda x: x.get("score", 0),
+        reverse=True
+    )
+
+    return {
+        "message": "Resume analysis completed",
+        "total_candidates": len(candidates),
+        "ranked_candidates": candidates
+    }
+# FINAL CANDIDATE REPORT
+
+@app.get("/generate-report")
+def generate_report(
+    job_description: str = "python machine learning sql artificial intelligence"
+):
+    results = analyze_resumes(job_description)
+
+    report_dir = Path("reports")
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    report_path = report_dir / "candidate_report.json"
+
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=4)
+
+    return {
+        "message": "Candidate report generated successfully",
+        "report_file": str(report_path),
+        "total_candidates": results["total_candidates"],
+        "ranked_candidates": results["ranked_candidates"]
+    }
